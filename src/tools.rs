@@ -222,6 +222,7 @@ pub fn show_impl(
     project: &Project,
     name: Option<&str>,
     format: Option<String>,
+    all: bool,
 ) -> anyhow::Result<String> {
     if let Some(name) = name {
         let detail = detail_impl(project, name)?;
@@ -235,12 +236,22 @@ pub fn show_impl(
     }
 
     let conn = project.open_registry()?;
-    let plans = db::list(&conn, None)?;
+    let mut plans = db::list(&conn, None)?;
+    let mut footer = String::new();
+    if !all {
+        let total = plans.len();
+        plans.retain(|p| p.status != "done");
+        let hidden = total - plans.len();
+        if hidden > 0 {
+            footer = format!("\n{hidden} done hidden — use all=true");
+        }
+    }
     let edges = db::all_edges(&conn)?;
     match format.as_deref().unwrap_or("board") {
-        "tree" => Ok(render_tree(&plans, &edges)),
+        "tree" => Ok(render_tree(&plans, &edges) + &footer),
+        // Mermaid renders the full edge graph; no filter, no footer.
         "mermaid" => Ok(render_mermaid(&edges)),
-        _ => Ok(render_board(&plans, &edges)),
+        _ => Ok(render_board(&plans, &edges) + &footer),
     }
 }
 
@@ -337,6 +348,8 @@ pub struct ShowArgs {
     pub name: Option<String>,
     /// Board view without a name: 'board' (default), 'tree', or 'mermaid'.
     pub format: Option<String>,
+    /// Include done plans on the board and tree. Default: done plans are hidden.
+    pub all: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -450,10 +463,15 @@ pub struct BrainIdArgs {
 #[tool_router(server_handler)]
 impl MindTools {
     #[tool(
-        description = "Show plan state. Without arguments: the whole board. With format=tree or mermaid: the dependency graph. With name: full record of one plan — goal, context, definition of done, todos, notes — plus its dependencies and dependents."
+        description = "Show plan state. Without arguments: the whole board, done plans hidden (all=true includes them). With format=tree or mermaid: the dependency graph. With name: full record of one plan — goal, context, definition of done, todos, notes — plus its dependencies and dependents."
     )]
     async fn plans_show(&self, Parameters(args): Parameters<ShowArgs>) -> CallToolResult {
-        match show_impl(&self.project, args.name.as_deref(), args.format) {
+        match show_impl(
+            &self.project,
+            args.name.as_deref(),
+            args.format,
+            args.all.unwrap_or(false),
+        ) {
             Ok(out) => tool_ok(out),
             Err(e) => tool_err(e.to_string()),
         }

@@ -683,6 +683,80 @@ fn detail_renders_sections_and_omits_empty() {
     assert!(out.contains("depends on: dep"));
 }
 
+// ---------- plans_show done filter ----------
+
+/// A project whose registry holds two open plans and two done plans.
+fn project_with_plans(tag: &str) -> state::Project {
+    let repo = std::env::temp_dir().join(format!("mind-show-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    let project = test_project(&repo);
+    let conn = db::open(&project.db_path()).unwrap();
+    db::insert(&conn, &plan("live", "in_progress")).unwrap();
+    db::insert(&conn, &plan("queued", "pending")).unwrap();
+    db::insert(&conn, &plan("finished", "done")).unwrap();
+    db::insert(&conn, &plan("shipped", "done")).unwrap();
+    project
+}
+
+#[test]
+fn show_board_hides_done_and_counts_footer() {
+    let project = project_with_plans("board");
+    let out = tools::show_impl(&project, None, None, false).unwrap();
+    assert!(out.contains("| live |"), "{out}");
+    assert!(out.contains("| queued |"), "{out}");
+    assert!(!out.contains("finished"), "{out}");
+    assert!(!out.contains("shipped"), "{out}");
+    assert!(out.contains("2 done hidden — use all=true"), "{out}");
+}
+
+#[test]
+fn show_board_all_true_restores_done() {
+    let project = project_with_plans("board-all");
+    let out = tools::show_impl(&project, None, None, true).unwrap();
+    assert!(out.contains("| finished |"), "{out}");
+    assert!(out.contains("| shipped |"), "{out}");
+    assert!(!out.contains("hidden"), "{out}");
+}
+
+#[test]
+fn show_tree_hides_done_unless_all() {
+    let project = project_with_plans("tree");
+    let tree = tools::show_impl(&project, None, Some("tree".into()), false).unwrap();
+    assert!(tree.contains("live"), "{tree}");
+    assert!(tree.contains("queued"), "{tree}");
+    assert!(!tree.contains("finished"), "{tree}");
+    assert!(!tree.contains("shipped"), "{tree}");
+    assert!(tree.contains("2 done hidden — use all=true"), "{tree}");
+
+    let full = tools::show_impl(&project, None, Some("tree".into()), true).unwrap();
+    assert!(full.contains("finished"), "{full}");
+    assert!(!full.contains("hidden"), "{full}");
+}
+
+#[test]
+fn show_named_detail_ignores_done_filter() {
+    let project = project_with_plans("detail");
+    let out = tools::show_impl(&project, Some("finished"), None, false).unwrap();
+    assert!(out.contains("# finished —"), "{out}");
+    assert!(out.contains("- status: done"), "{out}");
+    assert!(out.contains("## Goal"), "{out}");
+    assert!(!out.contains("hidden"), "{out}");
+}
+
+#[test]
+fn show_mermaid_stays_unfiltered() {
+    let project = project_with_plans("mermaid");
+    let conn = db::open(&project.db_path()).unwrap();
+    db::set_deps(&conn, "queued", &["finished".to_string()]).unwrap();
+
+    let no_all = tools::show_impl(&project, None, Some("mermaid".into()), false).unwrap();
+    let with_all = tools::show_impl(&project, None, Some("mermaid".into()), true).unwrap();
+    assert_eq!(no_all, with_all);
+    assert!(no_all.contains("queued-->|depends on|finished"), "{no_all}");
+    assert!(!no_all.contains("hidden"), "{no_all}");
+}
+
 // ---------- snapshots ----------
 
 fn populated_db() -> rusqlite::Connection {

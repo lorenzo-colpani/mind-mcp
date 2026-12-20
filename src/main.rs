@@ -10,7 +10,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("show") => {
-            println!("{}", tools::show_impl(&project, None, None)?);
+            println!("{}", tools::show_impl(&project, None, None, false)?);
             return Ok(());
         }
         Some("ready") => {
@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("graph") => {
-            println!("{}", tools::show_impl(&project, None, Some("tree".into()))?);
+            println!("{}", tools::show_impl(&project, None, Some("tree".into()), false)?);
             return Ok(());
         }
         Some(other) => {
