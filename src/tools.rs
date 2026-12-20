@@ -204,35 +204,63 @@ pub struct PlanDetail {
     pub notes: Vec<db::Note>,
 }
 
-pub fn detail_impl(project: &Project, name: &str) -> anyhow::Result<PlanDetail> {
+pub fn detail_opt(project: &Project, name: &str) -> anyhow::Result<Option<PlanDetail>> {
     let conn = project.open_registry()?;
     let Some(plan) = db::get(&conn, name)? else {
-        anyhow::bail!("unknown plan '{name}'");
+        return Ok(None);
     };
-    Ok(PlanDetail {
+    Ok(Some(PlanDetail {
         depends_on: db::deps_of(&conn, name)?,
         dependents: db::dependents_of(&conn, name)?,
         todos: db::todos_of(&conn, name)?,
         notes: db::notes_of(&conn, name)?,
         plan,
-    })
+    }))
+}
+
+pub fn detail_impl(project: &Project, name: &str) -> anyhow::Result<PlanDetail> {
+    detail_opt(project, name)?.ok_or_else(|| anyhow::anyhow!("unknown plan '{name}'"))
+}
+
+/// Batch renderer: each known name in full, in order, records separated by
+/// a blank line. Returns the output and the names missing from the registry
+/// — callers report those without dropping the known plans.
+pub fn render_details(
+    project: &Project,
+    names: &[String],
+) -> anyhow::Result<(String, Vec<String>)> {
+    let mut parts = Vec::new();
+    let mut unknown = Vec::new();
+    for name in names {
+        match detail_opt(project, name)? {
+            Some(d) => parts.push(render_detail(
+                &d.plan,
+                &d.depends_on,
+                &d.dependents,
+                &d.todos,
+                &d.notes,
+            )),
+            None => unknown.push(name.clone()),
+        }
+    }
+    Ok((parts.join("\n"), unknown))
 }
 
 pub fn show_impl(
     project: &Project,
-    name: Option<&str>,
+    names: Option<&[String]>,
     format: Option<String>,
     all: bool,
 ) -> anyhow::Result<String> {
-    if let Some(name) = name {
-        let detail = detail_impl(project, name)?;
-        return Ok(render_detail(
-            &detail.plan,
-            &detail.depends_on,
-            &detail.dependents,
-            &detail.todos,
-            &detail.notes,
-        ));
+    if let Some(names) = names {
+        if names.is_empty() {
+            return Ok("(no names given)".to_string());
+        }
+        let (mut out, unknown) = render_details(project, names)?;
+        if !unknown.is_empty() {
+            let _ = write!(out, "\nUnknown plans: {}", unknown.join(", "));
+        }
+        return Ok(out);
     }
 
     let conn = project.open_registry()?;
@@ -344,9 +372,9 @@ pub struct MindTools {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ShowArgs {
-    /// Plan name. Omit to show the whole board.
-    pub name: Option<String>,
-    /// Board view without a name: 'board' (default), 'tree', or 'mermaid'.
+    /// Plan names, rendered in order. Omit to show the whole board.
+    pub names: Option<Vec<String>>,
+    /// Board view without names: 'board' (default), 'tree', or 'mermaid'.
     pub format: Option<String>,
     /// Include done plans on the board and tree. Default: done plans are hidden.
     pub all: Option<bool>,
@@ -463,12 +491,12 @@ pub struct BrainIdArgs {
 #[tool_router(server_handler)]
 impl MindTools {
     #[tool(
-        description = "Show plan state. Without arguments: the whole board, done plans hidden (all=true includes them). With format=tree or mermaid: the dependency graph. With name: full record of one plan — goal, context, definition of done, todos, notes — plus its dependencies and dependents."
+        description = "Show plan state. Without arguments: the whole board, done plans hidden (all=true includes them). With format=tree or mermaid: the dependency graph. With names: full record of each plan, in order — goal, context, definition of done, todos, notes — plus its dependencies and dependents; unknown names are reported at the end without dropping the known plans."
     )]
     async fn plans_show(&self, Parameters(args): Parameters<ShowArgs>) -> CallToolResult {
         match show_impl(
             &self.project,
-            args.name.as_deref(),
+            args.names.as_deref(),
             args.format,
             args.all.unwrap_or(false),
         ) {

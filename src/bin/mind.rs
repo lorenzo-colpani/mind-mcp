@@ -40,8 +40,9 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// One plan in full: goal, context, definition of done, todos, notes.
-    Show { name: String },
+    /// Plans in full: goal, context, definition of done, todos, notes.
+    /// Unknown names fail the command and list every miss.
+    Show { names: Vec<String> },
     /// Pending plans whose every dependency is done.
     Ready,
     Add {
@@ -309,19 +310,38 @@ fn real_main() -> anyhow::Result<()> {
             }
         }
 
-        Cmd::Show { name } => {
-            let detail = tools::detail_impl(&project, name)?;
+        Cmd::Show { names } => {
+            let mut details = Vec::new();
+            let mut unknown = Vec::new();
+            for name in names {
+                match tools::detail_opt(&project, name)? {
+                    Some(d) => details.push(d),
+                    None => unknown.push(name.clone()),
+                }
+            }
+            if let [miss] = unknown.as_slice() {
+                anyhow::bail!("unknown plan '{miss}'");
+            }
+            if !unknown.is_empty() {
+                anyhow::bail!("unknown plans: {}", unknown.join(", "));
+            }
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&detail)?);
-            } else {
+                if details.len() == 1 {
+                    println!("{}", serde_json::to_string_pretty(&details[0])?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&details)?);
+                }
+                return Ok(());
+            }
+            for d in &details {
                 println!(
                     "{}",
                     tools::render_detail(
-                        &detail.plan,
-                        &detail.depends_on,
-                        &detail.dependents,
-                        &detail.todos,
-                        &detail.notes,
+                        &d.plan,
+                        &d.depends_on,
+                        &d.dependents,
+                        &d.todos,
+                        &d.notes,
                     )
                 );
             }

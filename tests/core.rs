@@ -737,11 +737,49 @@ fn show_tree_hides_done_unless_all() {
 #[test]
 fn show_named_detail_ignores_done_filter() {
     let project = project_with_plans("detail");
-    let out = tools::show_impl(&project, Some("finished"), None, false).unwrap();
+    let names = vec!["finished".to_string()];
+    let out = tools::show_impl(&project, Some(names.as_slice()), None, false).unwrap();
     assert!(out.contains("# finished —"), "{out}");
     assert!(out.contains("- status: done"), "{out}");
     assert!(out.contains("## Goal"), "{out}");
     assert!(!out.contains("hidden"), "{out}");
+}
+
+#[test]
+fn show_batch_renders_each_plan_in_order() {
+    let project = project_with_plans("batch");
+    let names = vec!["queued".to_string(), "finished".to_string()];
+    let out = tools::show_impl(&project, Some(names.as_slice()), None, false).unwrap();
+    let queued = out.find("# queued —").unwrap();
+    let finished = out.find("# finished —").unwrap();
+    assert!(queued < finished, "{out}");
+    assert!(out.contains("- status: done"), "{out}");
+    assert!(!out.contains("Unknown plans"), "{out}");
+}
+
+#[test]
+fn show_batch_reports_unknown_and_keeps_known() {
+    let project = project_with_plans("batch-unknown");
+    let names = vec!["live".to_string(), "nope".to_string()];
+    let out = tools::show_impl(&project, Some(names.as_slice()), None, false).unwrap();
+    assert!(out.contains("# live —"), "{out}");
+    assert!(out.ends_with("Unknown plans: nope"), "{out}");
+}
+
+#[test]
+fn show_single_name_matches_direct_detail() {
+    let project = project_with_plans("batch-single");
+    let names = vec!["finished".to_string()];
+    let out = tools::show_impl(&project, Some(names.as_slice()), None, false).unwrap();
+    let d = tools::detail_impl(&project, "finished").unwrap();
+    let expected = tools::render_detail(
+        &d.plan,
+        &d.depends_on,
+        &d.dependents,
+        &d.todos,
+        &d.notes,
+    );
+    assert_eq!(out, expected);
 }
 
 #[test]
