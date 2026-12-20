@@ -795,6 +795,164 @@ fn show_mermaid_stays_unfiltered() {
     assert!(!no_all.contains("hidden"), "{no_all}");
 }
 
+// ---------- plans_search ----------
+
+/// An empty registry project the test seeds itself.
+fn search_project(tag: &str) -> state::Project {
+    let repo = std::env::temp_dir().join(format!("mind-search-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    test_project(&repo)
+}
+
+fn seed_plan(project: &state::Project, name: &str, status: &str, goal: &str) {
+    let conn = db::open(&project.db_path()).unwrap();
+    let mut p = plan(name, status);
+    p.goal = goal.to_string();
+    db::insert(&conn, &p).unwrap();
+}
+
+#[test]
+fn search_finds_each_field() {
+    let conn = memory_db();
+    db::insert(&conn, &plan("needle-plan", "pending")).unwrap();
+    db::insert(&conn, &plan("alpha", "pending")).unwrap();
+    db::update(
+        &conn,
+        "alpha",
+        &Patch {
+            title: Some("the needle in the title"),
+            goal: Some("goal chasing the needle"),
+            context: Some("context notes the needle too"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db::todo_add(&conn, "alpha", "step that greps the needle").unwrap();
+    db::note_add(&conn, "alpha", "a note about the needle").unwrap();
+
+    let hits = db::search(&conn, "needle").unwrap();
+    let found: Vec<(&str, &str)> = hits
+        .iter()
+        .map(|h| (h.plan.as_str(), h.field.as_str()))
+        .collect();
+    for (name, field) in [
+        ("needle-plan", "name"),
+        ("alpha", "title"),
+        ("alpha", "goal"),
+        ("alpha", "context"),
+        ("alpha", "todo"),
+        ("alpha", "note"),
+    ] {
+        assert!(found.contains(&(name, field)), "missing {name}/{field}: {found:?}");
+    }
+}
+
+#[test]
+fn search_is_case_insensitive_and_returns_the_line() {
+    let conn = memory_db();
+    db::insert(&conn, &plan("alpha", "pending")).unwrap();
+    db::update(
+        &conn,
+        "alpha",
+        &Patch {
+            goal: Some("Money flows uphill\nsecond line"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let hits = db::search(&conn, "MONEY").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].field, "goal");
+    // The matching line, not the whole field: the second line never shows.
+    assert_eq!(hits[0].line, "Money flows uphill");
+    assert_eq!(db::search(&conn, "money").unwrap().len(), 1);
+}
+
+#[test]
+fn search_treats_wildcards_as_plain_text() {
+    let conn = memory_db();
+    db::insert(&conn, &plan("alpha", "pending")).unwrap();
+    db::update(
+        &conn,
+        "alpha",
+        &Patch {
+            goal: Some("100% done"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let hits = db::search(&conn, "%").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].line, "100% done");
+    // A SQL LIKE would read %% as "match everything".
+    assert!(db::search(&conn, "%%").unwrap().is_empty());
+}
+
+#[test]
+fn search_full_detail_up_to_ten_plans() {
+    let project = search_project("full-ten");
+    for i in 0..10 {
+        seed_plan(&project, &format!("hit{i}"), "pending", "goal of money plan");
+    }
+    let out = tools::search_impl(&project, "money").unwrap();
+    assert!(out.contains("# hit0 —"), "{out}");
+    assert!(out.contains("# hit9 —"), "{out}");
+    assert!(!out.contains("why:"), "{out}");
+    assert!(!out.contains("plans match"), "{out}");
+}
+
+#[test]
+fn search_compact_table_above_ten_plans() {
+    let project = search_project("compact");
+    for i in 0..10 {
+        let name = format!("hit{i}");
+        seed_plan(&project, &name, "pending", &format!("goal of {name} money"));
+    }
+    seed_plan(&project, "hit10", "done", "goal of hit10 money");
+
+    let out = tools::search_impl(&project, "money").unwrap();
+    assert!(out.contains("11 plans match 'money'"), "{out}");
+    assert!(out.contains("| hit0 |"), "{out}");
+    // Done work stays in the table, glyph and all.
+    assert!(out.contains("| ✓ done |"), "{out}");
+    assert!(out.contains("why:"), "{out}");
+    assert!(out.contains("- hit3 (goal): goal of hit3 money"), "{out}");
+    // Compact mode never renders full records.
+    assert!(!out.contains("# hit0 —"), "{out}");
+}
+
+#[test]
+fn search_includes_done_plans_with_full_record() {
+    let project = search_project("done");
+    {
+        let conn = db::open(&project.db_path()).unwrap();
+        db::insert(&conn, &plan("archive", "done")).unwrap();
+        db::note_add(&conn, "archive", "landed via the money transfer fix").unwrap();
+    }
+    // The needle exists only in a done plan's note: one call, full record.
+    let out = tools::search_impl(&project, "money").unwrap();
+    assert!(out.contains("# archive —"), "{out}");
+    assert!(out.contains("- status: done"), "{out}");
+    assert!(out.contains("money transfer fix"), "{out}");
+}
+
+#[test]
+fn search_no_hits_and_empty_query() {
+    let project = search_project("empty");
+    {
+        let conn = db::open(&project.db_path()).unwrap();
+        db::insert(&conn, &plan("alpha", "pending")).unwrap();
+    }
+    assert_eq!(
+        tools::search_impl(&project, "missing-word").unwrap(),
+        "(no hits for 'missing-word')"
+    );
+    assert_eq!(tools::search_impl(&project, "   ").unwrap(), "(no query given)");
+}
+
 // ---------- snapshots ----------
 
 fn populated_db() -> rusqlite::Connection {

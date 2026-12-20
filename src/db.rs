@@ -468,6 +468,113 @@ pub fn ready(conn: &Connection) -> anyhow::Result<Vec<Plan>> {
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+// ---------- search ----------
+
+/// One search result: the plan, the field kind that matched
+/// (name, title, goal, context, note, todo), and the first matching line.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SearchHit {
+    pub plan: String,
+    pub field: String,
+    pub line: String,
+}
+
+/// Case-insensitive substring search across plan fields (name, title,
+/// goal, context) and every note and todo. Matching happens in Rust over
+/// lowercased text: SQLite LIKE would read `%` and `_` in the query as
+/// wildcards. One hit per plan and field; plans come back in run order.
+pub fn search(conn: &Connection, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    // (sort_order, plan name) rides along so the final sort is by run order.
+    let mut ranked: Vec<(i64, String, SearchHit)> = Vec::new();
+
+    let mut stmt = conn.prepare(
+        "SELECT name, sort_order, title, goal, context FROM plans ORDER BY sort_order, name",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (name, order, title, goal, context) = row?;
+        for (field, text) in [
+            ("name", name.as_str()),
+            ("title", title.as_str()),
+            ("goal", goal.as_str()),
+            ("context", context.as_str()),
+        ] {
+            if let Some(line) = matching_line(text, &needle) {
+                ranked.push((
+                    order,
+                    name.clone(),
+                    SearchHit {
+                        plan: name.clone(),
+                        field: field.into(),
+                        line,
+                    },
+                ));
+            }
+        }
+    }
+
+    // Notes and todos join the plans table so hits follow run order too.
+    for (sql, field) in [
+        (
+            "SELECT t.plan, p.sort_order, t.text FROM plan_todos t
+             JOIN plans p ON p.name = t.plan
+             ORDER BY p.sort_order, t.plan, t.sort_order, t.id",
+            "todo",
+        ),
+        (
+            "SELECT n.plan, p.sort_order, n.text FROM plan_notes n
+             JOIN plans p ON p.name = n.plan
+             ORDER BY p.sort_order, n.plan, n.id",
+            "note",
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (plan, order, text) = row?;
+            if let Some(line) = matching_line(&text, &needle) {
+                ranked.push((
+                    order,
+                    plan.clone(),
+                    SearchHit {
+                        plan,
+                        field: field.into(),
+                        line,
+                    },
+                ));
+            }
+        }
+    }
+
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(ranked.into_iter().map(|(_, _, hit)| hit).collect())
+}
+
+/// First line of `text` containing `needle`, both compared lowercased.
+fn matching_line(text: &str, needle: &str) -> Option<String> {
+    text.lines()
+        .find(|line| line.to_lowercase().contains(needle))
+        .map(str::to_string)
+}
+
 // ---------- todos ----------
 
 pub fn todo_add(conn: &Connection, plan: &str, text: &str) -> anyhow::Result<i64> {

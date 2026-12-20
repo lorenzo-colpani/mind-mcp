@@ -28,6 +28,7 @@ mind board              # active plans, by run order
 mind board --all        # include finished work
 mind tree               # graph of active work
 mind show <plan>        # full record: goal, context, DoD, todos, notes
+mind search "query"     # substring across plans, notes, todos; 10 hits or fewer renders full records
 mind ready              # unblocked plans
 mind add <name> "<title>" --goal "..." --definition-of-done "..."
 mind update <name> --status done --merge-commit abc1234

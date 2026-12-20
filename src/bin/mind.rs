@@ -43,6 +43,10 @@ enum Cmd {
     /// Plans in full: goal, context, definition of done, todos, notes.
     /// Unknown names fail the command and list every miss.
     Show { names: Vec<String> },
+    /// Substring search across plans, notes, and todos, case-insensitive.
+    /// Up to 10 matching plans: full detail per hit. More: compact hit
+    /// table plus one why: line per hit.
+    Search { query: String },
     /// Pending plans whose every dependency is done.
     Ready,
     Add {
@@ -146,15 +150,6 @@ enum TodoCmd {
     },
 }
 
-fn glyphs(status: &str) -> &'static str {
-    match status {
-        "done" => "\u{2713}",        // check
-        "in_progress" => "\u{25cf}", // filled circle
-        "partial" => "\u{25d0}",     // half circle
-        _ => "\u{25cb}",             // empty circle
-    }
-}
-
 fn open_project() -> anyhow::Result<(Project, rusqlite::Connection)> {
     let project = Project::resolve()?;
     if project.prepare()? {
@@ -236,7 +231,7 @@ fn real_main() -> anyhow::Result<()> {
                 println!(
                     "{:<4} {} {:<24} {:<22} {}",
                     p.sort_order,
-                    glyphs(&p.status),
+                    tools::glyphs(&p.status),
                     p.name,
                     deps,
                     p.title
@@ -259,7 +254,7 @@ fn real_main() -> anyhow::Result<()> {
             let plans = db::list(&conn, None)?;
             let glyph_of = |name: &str| -> String {
                 match plans.iter().find(|p| p.name == name) {
-                    Some(p) => glyphs(&p.status).to_string(),
+                    Some(p) => tools::glyphs(&p.status).to_string(),
                     None => String::new(),
                 }
             };
@@ -347,6 +342,15 @@ fn real_main() -> anyhow::Result<()> {
             }
         }
 
+        Cmd::Search { query } => {
+            if cli.json {
+                let hits = db::search(&conn, query)?;
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+                return Ok(());
+            }
+            println!("{}", tools::search_impl(&project, query)?);
+        }
+
         Cmd::Ready => {
             let plans = db::ready(&conn)?;
             if cli.json {
@@ -354,7 +358,7 @@ fn real_main() -> anyhow::Result<()> {
                 return Ok(());
             }
             for p in &plans {
-                println!("{} {} — {}", glyphs(&p.status), p.name, p.title);
+                println!("{} {} — {}", tools::glyphs(&p.status), p.name, p.title);
             }
             if plans.is_empty() {
                 println!("nothing ready; everything is blocked or done");

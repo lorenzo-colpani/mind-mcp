@@ -1,4 +1,4 @@
-//! MCP tool surface. Eleven plans tools + four brain tools. The registry is the
+//! MCP tool surface. Twelve plans tools + four brain tools. The registry is the
 //! shared `plans.db`; nothing is generated or synced.
 
 use std::fmt::Write as _;
@@ -32,6 +32,18 @@ fn conn_of(project: &Project) -> Result<rusqlite::Connection, CallToolResult> {
 
 // ---------- rendering helpers ----------
 
+/// Status glyph, shared by the CLI and the search hit table: done marks
+/// finished work, filled/half/empty circles mark in-progress, partial,
+/// and pending.
+pub fn glyphs(status: &str) -> &'static str {
+    match status {
+        "done" => "\u{2713}",        // check
+        "in_progress" => "\u{25cf}", // filled circle
+        "partial" => "\u{25d0}",     // half circle
+        _ => "\u{25cb}",             // empty circle
+    }
+}
+
 fn render_board(plans: &[db::Plan], deps: &[(String, String)]) -> String {
     let mut out =
         String::from("| Name | Status | Order | Depends on | Goal |\n|---|---|---|---|---|\n");
@@ -45,6 +57,35 @@ fn render_board(plans: &[db::Plan], deps: &[(String, String)]) -> String {
             out,
             "| {} | {} | {} | {} | {} |",
             p.name,
+            p.status,
+            p.sort_order,
+            if dep_list.is_empty() {
+                "—".into()
+            } else {
+                dep_list.join(", ")
+            },
+            p.title
+        );
+    }
+    out
+}
+
+/// Board-style table for search hits. Same columns as the board, but the
+/// status column carries the glyph so done work stands out.
+fn render_hit_table(plans: &[db::Plan], deps: &[(String, String)]) -> String {
+    let mut out =
+        String::from("| Name | Status | Order | Depends on | Goal |\n|---|---|---|---|---|\n");
+    for p in plans {
+        let dep_list: Vec<&str> = deps
+            .iter()
+            .filter(|(a, _)| a == &p.name)
+            .map(|(_, b)| b.as_str())
+            .collect();
+        let _ = writeln!(
+            out,
+            "| {} | {} {} | {} | {} | {} |",
+            p.name,
+            glyphs(&p.status),
             p.status,
             p.sort_order,
             if dep_list.is_empty() {
@@ -283,6 +324,62 @@ pub fn show_impl(
     }
 }
 
+/// Above this many distinct matching plans, search drops to the compact
+/// hit table instead of full detail records.
+const SEARCH_FULL_DETAIL_LIMIT: usize = 10;
+
+/// Case-insensitive substring search across names, titles, goals,
+/// context, notes, and todos. Done plans always match. Up to the limit:
+/// the full detail record per hit, via the batch renderer. Past it: a
+/// compact hit table plus one why: line per hit naming the plan, the
+/// matched field, and the matching line.
+pub fn search_impl(project: &Project, query: &str) -> anyhow::Result<String> {
+    if query.trim().is_empty() {
+        return Ok("(no query given)".to_string());
+    }
+    let hits = {
+        let conn = project.open_registry()?;
+        db::search(&conn, query)?
+    };
+    if hits.is_empty() {
+        return Ok(format!("(no hits for '{query}')"));
+    }
+
+    // Distinct matching plans, in run order.
+    let mut names: Vec<String> = Vec::new();
+    for hit in &hits {
+        if !names.contains(&hit.plan) {
+            names.push(hit.plan.clone());
+        }
+    }
+
+    if names.len() <= SEARCH_FULL_DETAIL_LIMIT {
+        let (out, unknown) = render_details(project, &names)?;
+        // Hits come from this registry; a concurrent delete between the
+        // two reads is the only way a name goes missing here.
+        if !unknown.is_empty() {
+            let vanished = unknown.join(", ");
+            return Ok(format!("{out}\nVanished during search: {vanished}"));
+        }
+        return Ok(out);
+    }
+
+    let conn = project.open_registry()?;
+    let mut plans = db::list(&conn, None)?;
+    plans.retain(|p| names.contains(&p.name));
+    let mut out = format!(
+        "{} plans match '{}' — hit table below; show a plan by name for full detail\n\n",
+        names.len(),
+        query
+    );
+    out.push_str(&render_hit_table(&plans, &db::all_edges(&conn)?));
+    out.push_str("\nwhy:\n");
+    for hit in &hits {
+        let _ = writeln!(out, "- {} ({}): {}", hit.plan, hit.field, hit.line);
+    }
+    Ok(out)
+}
+
 /// Statuses a todo listing shows, in display order. Default: open work.
 /// `all` adds done. An explicit status filter replaces the default set.
 /// Unknown statuses yield an empty list; callers validate first.
@@ -378,6 +475,13 @@ pub struct ShowArgs {
     pub format: Option<String>,
     /// Include done plans on the board and tree. Default: done plans are hidden.
     pub all: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SearchArgs {
+    /// Plain substring, matched case-insensitively across plan names,
+    /// titles, goals, context, notes, and todos.
+    pub query: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -500,6 +604,16 @@ impl MindTools {
             args.format,
             args.all.unwrap_or(false),
         ) {
+            Ok(out) => tool_ok(out),
+            Err(e) => tool_err(e.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Substring search across the plan registry — plan name, title, goal, context, plus every note and todo — case-insensitive. Up to 10 distinct plans hit: full detail record per hit. More: compact hit table plus one why: line per hit (plan, matched field, matching line). Done plans are included, status shown."
+    )]
+    async fn plans_search(&self, Parameters(args): Parameters<SearchArgs>) -> CallToolResult {
+        match search_impl(&self.project, &args.query) {
             Ok(out) => tool_ok(out),
             Err(e) => tool_err(e.to_string()),
         }
