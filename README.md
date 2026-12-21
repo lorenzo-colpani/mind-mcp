@@ -5,10 +5,9 @@ outside every work tree at `~/.config/opencode/mind/<repo-slug>/plans.db`
 — machine-local, shared by every clone and worktree of the repo. The slug
 derives from the origin remote URL (`owner-repo`), falling back to the
 checkout-root basename for local-only repos. A legacy `plans.db` at the
-repo root moves into the state dir on first open. Two ways in:
+repo root moves into the state dir on first open. One way in:
 
-- **MCP server** — tools an AI agent calls (`plans_*`)
-- **mind CLI** — the same operations for humans
+- **mind CLI** — the full surface: browse, mutate, snapshot
 
 The database is the only live artifact. Portable YAML snapshots exist for
 git history and machine moves (`mind export` / `mind import`).

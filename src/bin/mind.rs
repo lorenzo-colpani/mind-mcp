@@ -1,6 +1,6 @@
 //! Human-facing CLI over the mind registry: browse plans, the dependency
-//! tree, and mutate entries exactly like the MCP tools do — same shared
-//! plans.db, no drift.
+//! tree, and mutate entries. One binary, one surface; the registry is the
+//! shared plans.db.
 
 use clap::{Parser, Subcommand};
 use mind_mcp::{adopt, db, snapshot, state::Project, tools};
