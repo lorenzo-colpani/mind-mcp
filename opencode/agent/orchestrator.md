@@ -46,7 +46,7 @@ Spawn the `executor` subagent with this contract in the prompt:
 
 1. Plan name and the lane port.
 2. Create the tree from fresh master: `devctl wt new <plan-name>`, work
-   inside `/home/lorenzo/projects/bebaiha-<plan-name>`. The tree pins
+   inside `/home/lorenzo/projects/bebahia-<plan-name>`. The tree pins
    nightly through `rust-toolchain.toml` — do not override toolchains.
 3. Run the normal executor workflow there: mind todos, small commits pushed
    to the feature branch as you go, `devctl test` inside the tree for every

@@ -39,7 +39,7 @@
         "/home/lorenzo/projects/mind-mcp/target/release/mind-mcp"
       ],
       "environment": {
-        "MIND_REPO": "/home/lorenzo/projects/bebaiha"
+        "MIND_REPO": "/home/lorenzo/projects/bebahia"
       },
       "enabled": true
     }

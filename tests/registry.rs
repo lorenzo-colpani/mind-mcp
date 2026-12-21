@@ -14,8 +14,8 @@ use mind_mcp::{db, snapshot};
 fn slug_from_url_covers_the_git_forms() {
     let cases = [
         (
-            "git@github.com:lorenzo-colpani/bebaiha.git",
-            "lorenzo-colpani-bebaiha",
+            "git@github.com:lorenzo-colpani/bebahia.git",
+            "lorenzo-colpani-bebahia",
         ),
         ("https://github.com/Owner/Repo.git", "owner-repo"),
         ("https://user:pass@github.com/owner/repo.git", "owner-repo"),
