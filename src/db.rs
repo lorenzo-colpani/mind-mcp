@@ -15,11 +15,17 @@ pub const REVIEW_TYPES: [&str; 3] = ["deep", "quick", "none"];
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Plan {
+    /// Stable identity: assigned once, never reused. The name stays the
+    /// mutation handle; the id is the short reference for humans and agents.
+    pub id: i64,
     pub name: String,
     pub title: String,
     pub branch: String,
     pub status: String,
-    pub sort_order: i64,
+    /// Completion timestamp, set automatically on the done transition and
+    /// cleared on reopen. Empty means never done — historical rows carry
+    /// no date by design.
+    pub done_at: String,
     pub merge_commit: String,
     pub goal: String,
     pub context: String,
@@ -44,16 +50,19 @@ pub struct Note {
     pub created_at: String,
 }
 
-pub const PLAN_COLS: &str = "name, title, branch, status, sort_order, merge_commit, \
+pub const PLAN_COLS: &str = "id, name, title, branch, status, done_at, merge_commit, \
                              goal, context, definition_of_done, review_type";
+const PLAN_COLS_NO_ID: &str = "name, title, branch, status, done_at, merge_commit, \
+                               goal, context, definition_of_done, review_type";
 
 const BASE_SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS plans(
-   name TEXT PRIMARY KEY,
+   id INTEGER PRIMARY KEY AUTOINCREMENT,
+   name TEXT NOT NULL UNIQUE,
    title TEXT NOT NULL,
    branch TEXT NOT NULL DEFAULT '',
    status TEXT NOT NULL CHECK(status IN ('pending','in_progress','partial','done')),
-   sort_order INTEGER NOT NULL DEFAULT 0,
+   done_at TEXT NOT NULL DEFAULT '',
    merge_commit TEXT NOT NULL DEFAULT '',
    goal TEXT NOT NULL DEFAULT '',
    context TEXT NOT NULL DEFAULT '',
@@ -98,17 +107,17 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
-/// Bring a pre-rename database (progress column, no plan fields) up to the
-/// current shape. Idempotent; no-op on fresh databases. Two processes may
-/// race past the column check, so duplicate/no-such-column errors are
-/// success.
+/// Bring older databases up to the current shape. Idempotent; no-op on
+/// fresh databases. Two processes may race past a check, so duplicate /
+/// no-such-column errors are success, and the table rebuild re-checks
+/// inside its write transaction.
 fn upgrade(conn: &Connection) -> anyhow::Result<()> {
     let cols: Vec<String> = {
         let mut stmt = conn.prepare("PRAGMA table_info(plans)")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    const ADD: [(&str, &str); 4] = [
+    const ADD: [(&str, &str); 5] = [
         ("goal", "TEXT NOT NULL DEFAULT ''"),
         ("context", "TEXT NOT NULL DEFAULT ''"),
         ("definition_of_done", "TEXT NOT NULL DEFAULT ''"),
@@ -116,6 +125,7 @@ fn upgrade(conn: &Connection) -> anyhow::Result<()> {
             "review_type",
             "TEXT NOT NULL DEFAULT 'deep' CHECK(review_type IN ('deep','quick','none'))",
         ),
+        ("done_at", "TEXT NOT NULL DEFAULT ''"),
     ];
     for (col, decl) in ADD {
         if cols.iter().any(|c| c == col) {
@@ -133,16 +143,82 @@ fn upgrade(conn: &Connection) -> anyhow::Result<()> {
     {
         return Err(e.into());
     }
+    if cols.iter().any(|c| c == "sort_order") || !cols.iter().any(|c| c == "id") {
+        rebuild_plans_table(conn)?;
+    }
     Ok(())
+}
+
+/// Replace the pre-id plans table (identity = name, ordering =
+/// sort_order) with the current one (identity = id, no sort_order).
+/// SQLite cannot ALTER a primary key in, so the rows move through a
+/// fresh table. Ids are assigned deterministically: created_at, then
+/// name. done_at stays empty — historical completions carry no date by
+/// decision. The shape re-check sits inside the write transaction, so a
+/// second process that already read the old shape skips instead of
+/// dropping the rebuilt table.
+fn rebuild_plans_table(conn: &Connection) -> anyhow::Result<()> {
+    // Foreign keys must be off outside a transaction for the drop/rename
+    // to pass; plan_deps references plans(name), and the name survives
+    // the rebuild, so the reference stays valid.
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let run = || -> anyhow::Result<()> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let stale = table_has_column(conn, "sort_order")? || !table_has_column(conn, "id")?;
+        if !stale {
+            conn.execute_batch("COMMIT")?;
+            return Ok(());
+        }
+        if let Err(e) = conn.execute_batch(REBUILD_SQL) {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e.into());
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    };
+    let result = run();
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    result
+}
+
+const REBUILD_SQL: &str = "\
+CREATE TABLE plans_new(
+   id INTEGER PRIMARY KEY AUTOINCREMENT,
+   name TEXT NOT NULL UNIQUE,
+   title TEXT NOT NULL,
+   branch TEXT NOT NULL DEFAULT '',
+   status TEXT NOT NULL CHECK(status IN ('pending','in_progress','partial','done')),
+   done_at TEXT NOT NULL DEFAULT '',
+   merge_commit TEXT NOT NULL DEFAULT '',
+   goal TEXT NOT NULL DEFAULT '',
+   context TEXT NOT NULL DEFAULT '',
+   definition_of_done TEXT NOT NULL DEFAULT '',
+   review_type TEXT NOT NULL DEFAULT 'deep' CHECK(review_type IN ('deep','quick','none')),
+   created_at TEXT NOT NULL DEFAULT (datetime('now')),
+   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+ );
+ INSERT INTO plans_new(name, title, branch, status, done_at, merge_commit,
+    goal, context, definition_of_done, review_type, created_at, updated_at)
+ SELECT name, title, branch, status, '', merge_commit,
+    goal, context, definition_of_done, review_type, created_at, updated_at
+ FROM plans ORDER BY created_at, name, rowid;
+ DROP TABLE plans;
+ ALTER TABLE plans_new RENAME TO plans;";
+
+fn table_has_column(conn: &Connection, column: &str) -> anyhow::Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA table_info(plans)")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    Ok(rows.filter_map(Result::ok).any(|c| c == column))
 }
 
 fn row_to_plan(row: &rusqlite::Row) -> rusqlite::Result<Plan> {
     Ok(Plan {
+        id: row.get("id")?,
         name: row.get("name")?,
         title: row.get("title")?,
         branch: row.get("branch")?,
         status: row.get("status")?,
-        sort_order: row.get("sort_order")?,
+        done_at: row.get("done_at")?,
         merge_commit: row.get("merge_commit")?,
         goal: row.get("goal")?,
         context: row.get("context")?,
@@ -153,10 +229,8 @@ fn row_to_plan(row: &rusqlite::Row) -> rusqlite::Result<Plan> {
 
 pub fn list(conn: &Connection, status: Option<&str>) -> anyhow::Result<Vec<Plan>> {
     let sql = match status {
-        Some(_) => {
-            format!("SELECT {PLAN_COLS} FROM plans WHERE status = ?1 ORDER BY sort_order, name")
-        }
-        None => format!("SELECT {PLAN_COLS} FROM plans ORDER BY sort_order, name"),
+        Some(_) => format!("SELECT {PLAN_COLS} FROM plans WHERE status = ?1 ORDER BY id"),
+        None => format!("SELECT {PLAN_COLS} FROM plans ORDER BY id"),
     };
     let mut stmt = conn.prepare(&sql)?;
     let rows = match status {
@@ -176,13 +250,12 @@ pub fn get(conn: &Connection, name: &str) -> anyhow::Result<Option<Plan>> {
         .optional()?)
 }
 
-/// Direct dependencies (what this plan waits for).
+/// Direct dependencies (what this plan waits for). Ordered by the
+/// dependency's id so snapshot bytes never depend on scan order.
 pub fn deps_of(conn: &Connection, name: &str) -> anyhow::Result<Vec<String>> {
-    // `depends_on` breaks ties so equal sort_order still order stably:
-    // snapshot bytes must not depend on scan order.
     let mut stmt = conn.prepare(
         "SELECT depends_on FROM plan_deps WHERE plan = ?1
-         ORDER BY (SELECT sort_order FROM plans WHERE name = depends_on), depends_on",
+         ORDER BY (SELECT id FROM plans WHERE name = depends_on), depends_on",
     )?;
     let rows = stmt.query_map(params![name], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -200,14 +273,6 @@ pub fn all_edges(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare("SELECT plan, depends_on FROM plan_deps ORDER BY plan")?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
-}
-
-pub fn next_order(conn: &Connection) -> anyhow::Result<i64> {
-    Ok(conn.query_row(
-        "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM plans",
-        [],
-        |r| r.get(0),
-    )?)
 }
 
 pub fn insert(conn: &Connection, p: &Plan) -> anyhow::Result<()> {
@@ -231,35 +296,59 @@ pub fn insert(conn: &Connection, p: &Plan) -> anyhow::Result<()> {
             REVIEW_TYPES.join(", ")
         );
     }
-    conn.execute(
-        &format!(
-            "INSERT INTO plans({PLAN_COLS})
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-        ),
-        params![
-            p.name,
-            p.title,
-            p.branch,
-            p.status,
-            p.sort_order,
-            p.merge_commit,
-            p.goal,
-            p.context,
-            p.definition_of_done,
-            p.review_type,
-        ],
-    )?;
+    // id > 0 restores an explicit id (snapshot import); normal adds leave
+    // id at 0 and let AUTOINCREMENT assign the next one. AUTOINCREMENT
+    // never reuses a freed id.
+    if p.id > 0 {
+        conn.execute(
+            "INSERT INTO plans(id, name, title, branch, status, done_at, merge_commit,
+                goal, context, definition_of_done, review_type)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                p.id,
+                p.name,
+                p.title,
+                p.branch,
+                p.status,
+                p.done_at,
+                p.merge_commit,
+                p.goal,
+                p.context,
+                p.definition_of_done,
+                p.review_type,
+            ],
+        )?;
+    } else {
+        conn.execute(
+            &format!(
+                "INSERT INTO plans({PLAN_COLS_NO_ID})
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+            ),
+            params![
+                p.name,
+                p.title,
+                p.branch,
+                p.status,
+                p.done_at,
+                p.merge_commit,
+                p.goal,
+                p.context,
+                p.definition_of_done,
+                p.review_type,
+            ],
+        )?;
+    }
     Ok(())
 }
 
 /// Update provided fields only. `depends_on` here means: replace the whole
-/// list. `None` leaves it untouched.
+/// list. `None` leaves it untouched. A status change to `done` stamps
+/// `done_at`; any move off `done` clears it.
 #[derive(Default)]
 pub struct Patch<'a> {
     pub title: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub status: Option<&'a str>,
-    pub order: Option<i64>,
     pub merge_commit: Option<&'a str>,
     pub goal: Option<&'a str>,
     pub context: Option<&'a str>,
@@ -268,9 +357,7 @@ pub struct Patch<'a> {
 }
 
 pub fn update(conn: &Connection, name: &str, patch: &Patch) -> anyhow::Result<()> {
-    if get(conn, name)?.is_none() {
-        bail!("unknown plan '{name}'");
-    }
+    let current = get(conn, name)?.ok_or_else(|| anyhow::anyhow!("unknown plan '{name}'"))?;
     if let Some(status) = patch.status
         && !STATUSES.contains(&status)
     {
@@ -320,9 +407,14 @@ pub fn update(conn: &Connection, name: &str, patch: &Patch) -> anyhow::Result<()
     if let Some(v) = patch.review_type {
         push_str!("review_type", v)
     }
-    if let Some(v) = patch.order {
-        sets.push("sort_order = ?");
-        values.push(Box::new(v));
+    if let Some(status) = patch.status {
+        let now_done = status == "done";
+        let was_done = current.status == "done";
+        if now_done && !was_done {
+            sets.push("done_at = datetime('now')");
+        } else if !now_done && was_done {
+            sets.push("done_at = ''");
+        }
     }
 
     // Positional binding: sets[i] pairs with values[i].
@@ -454,7 +546,8 @@ pub fn with_immediate<T>(
     }
 }
 
-/// Pending plans whose every dependency is `done`.
+/// Pending plans whose every dependency is `done`, ordered by id. Callers
+/// rank by unlock score (`priority_sort`).
 pub fn ready(conn: &Connection) -> anyhow::Result<Vec<Plan>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {PLAN_COLS} FROM plans p
@@ -462,10 +555,79 @@ pub fn ready(conn: &Connection) -> anyhow::Result<Vec<Plan>> {
                AND NOT EXISTS (
                  SELECT 1 FROM plan_deps d JOIN plans q ON q.name = d.depends_on
                  WHERE d.plan = p.name AND q.status <> 'done')
-             ORDER BY p.sort_order, p.name"
+             ORDER BY p.id"
     ))?;
     let rows = stmt.query_map([], row_to_plan)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+// ---------- graph priority ----------
+
+/// Unlock score per open plan: the count of distinct not-done plans that
+/// become reachable when this plan lands — direct dependents plus
+/// everything they unlock in turn. Traversal never expands through a
+/// done plan: its dependents are already unblocked, so the plan beneath
+/// it opens no new work. Pure function of the dependency graph, so the
+/// pick order stays deterministic.
+pub fn unlock_scores(
+    conn: &Connection,
+) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+    let mut stmt = conn.prepare("SELECT name, status FROM plans")?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut dependents: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for (plan_name, dep) in all_edges(conn)? {
+        dependents.entry(dep).or_default().push(plan_name);
+    }
+
+    let mut scores = std::collections::HashMap::new();
+    for (name, status) in &rows {
+        if status == "done" {
+            continue;
+        }
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut stack: Vec<String> = dependents.get(name).cloned().unwrap_or_default();
+        while let Some(node) = stack.pop() {
+            if rows
+                .iter()
+                .any(|(n, s)| n == &node && s == "done")
+            {
+                continue;
+            }
+            if !visited.insert(node.clone()) {
+                continue;
+            }
+            stack.extend(dependents.get(&node).cloned().unwrap_or_default());
+        }
+        scores.insert(name.clone(), visited.len() as i64);
+    }
+    Ok(scores)
+}
+
+/// Board/ready order, derived once and shared by every surface:
+/// active work first (id asc), then pending by unlock score descending
+/// with id as the tiebreak, done work last (id asc).
+pub fn priority_sort(mut plans: Vec<Plan>, scores: &std::collections::HashMap<String, i64>) -> Vec<Plan> {
+    fn rank(status: &str) -> u8 {
+        match status {
+            "pending" => 1,
+            "done" => 2,
+            _ => 0, // in_progress, partial
+        }
+    }
+    let score = |p: &Plan| scores.get(&p.name).copied().unwrap_or(0);
+    plans.sort_by(|a, b| {
+        rank(&a.status)
+            .cmp(&rank(&b.status))
+            .then_with(|| match (rank(&a.status), rank(&b.status)) {
+                (1, 1) => score(b).cmp(&score(a)).then_with(|| a.id.cmp(&b.id)),
+                _ => a.id.cmp(&b.id),
+            })
+    });
+    plans
 }
 
 // ---------- search ----------
@@ -488,11 +650,11 @@ pub fn search(conn: &Connection, query: &str) -> anyhow::Result<Vec<SearchHit>> 
     if needle.is_empty() {
         return Ok(Vec::new());
     }
-    // (sort_order, plan name) rides along so the final sort is by run order.
+    // (id, plan name) rides along so the final sort is by creation order.
     let mut ranked: Vec<(i64, String, SearchHit)> = Vec::new();
 
     let mut stmt = conn.prepare(
-        "SELECT name, sort_order, title, goal, context FROM plans ORDER BY sort_order, name",
+        "SELECT name, id, title, goal, context FROM plans ORDER BY id",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -504,7 +666,7 @@ pub fn search(conn: &Connection, query: &str) -> anyhow::Result<Vec<SearchHit>> 
         ))
     })?;
     for row in rows {
-        let (name, order, title, goal, context) = row?;
+        let (name, id, title, goal, context) = row?;
         for (field, text) in [
             ("name", name.as_str()),
             ("title", title.as_str()),
@@ -513,7 +675,7 @@ pub fn search(conn: &Connection, query: &str) -> anyhow::Result<Vec<SearchHit>> 
         ] {
             if let Some(line) = matching_line(text, &needle) {
                 ranked.push((
-                    order,
+                    id,
                     name.clone(),
                     SearchHit {
                         plan: name.clone(),
@@ -525,18 +687,18 @@ pub fn search(conn: &Connection, query: &str) -> anyhow::Result<Vec<SearchHit>> 
         }
     }
 
-    // Notes and todos join the plans table so hits follow run order too.
+    // Notes and todos join the plans table so hits follow id order too.
     for (sql, field) in [
         (
-            "SELECT t.plan, p.sort_order, t.text FROM plan_todos t
+            "SELECT t.plan, p.id, t.text FROM plan_todos t
              JOIN plans p ON p.name = t.plan
-             ORDER BY p.sort_order, t.plan, t.sort_order, t.id",
+             ORDER BY p.id, t.plan, t.sort_order, t.id",
             "todo",
         ),
         (
-            "SELECT n.plan, p.sort_order, n.text FROM plan_notes n
+            "SELECT n.plan, p.id, n.text FROM plan_notes n
              JOIN plans p ON p.name = n.plan
-             ORDER BY p.sort_order, n.plan, n.id",
+             ORDER BY p.id, n.plan, n.id",
             "note",
         ),
     ] {
@@ -549,10 +711,10 @@ pub fn search(conn: &Connection, query: &str) -> anyhow::Result<Vec<SearchHit>> 
             ))
         })?;
         for row in rows {
-            let (plan, order, text) = row?;
+            let (plan, id, text) = row?;
             if let Some(line) = matching_line(&text, &needle) {
                 ranked.push((
-                    order,
+                    id,
                     plan.clone(),
                     SearchHit {
                         plan,

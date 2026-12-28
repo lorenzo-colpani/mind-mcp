@@ -8,11 +8,12 @@ use mind_mcp::tools;
 
 fn plan(name: &str, status: &str) -> Plan {
     Plan {
+        id: 0,
         name: name.into(),
         title: format!("title of {name}"),
         branch: format!("feat/{name}"),
         status: status.into(),
-        sort_order: 0,
+        done_at: String::new(),
         merge_commit: String::new(),
         goal: format!("goal of {name}"),
         context: String::new(),
@@ -70,7 +71,6 @@ fn update_only_touches_provided_fields() {
         "alpha",
         &Patch {
             title: Some("new title"),
-            order: Some(7),
             review_type: Some("quick"),
             ..Default::default()
         },
@@ -78,11 +78,175 @@ fn update_only_touches_provided_fields() {
     .unwrap();
     let got = db::get(&conn, "alpha").unwrap().unwrap();
     assert_eq!(got.title, "new title");
-    assert_eq!(got.sort_order, 7);
     assert_eq!(got.review_type, "quick");
     assert_eq!(got.status, "pending");
     assert_eq!(got.branch, "feat/alpha");
     assert_eq!(got.goal, "goal of alpha");
+    assert!(got.done_at.is_empty());
+    // The id was assigned on insert and stays stable across updates.
+    let id = got.id;
+    assert!(id > 0);
+    db::update(
+        &conn,
+        "alpha",
+        &Patch {
+            title: Some("third title"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(db::get(&conn, "alpha").unwrap().unwrap().id, id);
+}
+
+#[test]
+fn done_at_is_automatic_and_clears_on_reopen() {
+    let conn = memory_db();
+    db::insert(&conn, &plan("alpha", "pending")).unwrap();
+
+    // Non-done updates never stamp a date.
+    db::update(
+        &conn,
+        "alpha",
+        &Patch {
+            status: Some("in_progress"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(db::get(&conn, "alpha").unwrap().unwrap().done_at.is_empty());
+
+    // The done transition stamps the date automatically.
+    db::update(
+        &conn,
+        "alpha",
+        &Patch {
+            status: Some("done"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let done_at = db::get(&conn, "alpha").unwrap().unwrap().done_at;
+    assert!(!done_at.is_empty(), "done_at must be set on completion");
+
+    // Reopening clears it; completing again re-stamps.
+    db::update(
+        &conn,
+        "alpha",
+        &Patch {
+            status: Some("pending"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(db::get(&conn, "alpha").unwrap().unwrap().done_at.is_empty());
+    db::update(
+        &conn,
+        "alpha",
+        &Patch {
+            status: Some("done"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!db::get(&conn, "alpha").unwrap().unwrap().done_at.is_empty());
+}
+
+#[test]
+fn ids_are_stable_and_never_reused() {
+    let conn = memory_db();
+    db::insert(&conn, &plan("a", "pending")).unwrap();
+    db::insert(&conn, &plan("b", "pending")).unwrap();
+    db::insert(&conn, &plan("c", "pending")).unwrap();
+    let id_a = db::get(&conn, "a").unwrap().unwrap().id;
+    let id_c = db::get(&conn, "c").unwrap().unwrap().id;
+    assert!(id_a < id_c);
+
+    // Removing a plan never frees its id for reuse.
+    db::delete(&conn, "b").unwrap();
+    db::insert(&conn, &plan("d", "pending")).unwrap();
+    let id_d = db::get(&conn, "d").unwrap().unwrap().id;
+    assert!(
+        id_d > id_c,
+        "new ids must continue past deleted rows: {id_d} vs {id_c}"
+    );
+    assert_eq!(db::get(&conn, "a").unwrap().unwrap().id, id_a);
+
+    // Rename keeps the id: identity moves, the handle survives.
+    db::rename(&conn, "a", "renamed").unwrap();
+    assert_eq!(db::get(&conn, "renamed").unwrap().unwrap().id, id_a);
+}
+
+#[test]
+fn unlock_scores_rank_gateway_plans_first() {
+    let conn = memory_db();
+    // Graph: root unlocks mid1 and mid2; mid1 unlocks leaf1; leaf plans
+    // unlock nothing. A done plan in the chain adds no score.
+    for (name, status) in [
+        ("root", "pending"),
+        ("mid1", "pending"),
+        ("mid2", "pending"),
+        ("leaf1", "pending"),
+        ("leaf2", "pending"),
+        ("done-gate", "done"),
+        ("through-done", "pending"),
+    ] {
+        db::insert(&conn, &plan(name, status)).unwrap();
+    }
+    db::set_deps(&conn, "mid1", &["root".into()]).unwrap();
+    db::set_deps(&conn, "mid2", &["root".into()]).unwrap();
+    db::set_deps(&conn, "leaf1", &["mid1".into()]).unwrap();
+    db::set_deps(&conn, "done-gate", &["root".into()]).unwrap();
+    db::set_deps(&conn, "through-done", &["done-gate".into()]).unwrap();
+
+    let scores = db::unlock_scores(&conn).unwrap();
+    // root: mid1, mid2, leaf1 (through mid1). done-gate adds nothing —
+    // it is already done, and traversal stops there, so through-done is
+    // never reached or counted.
+    assert_eq!(scores.get("root"), Some(&3));
+    assert_eq!(scores.get("mid1"), Some(&1)); // leaf1
+    assert_eq!(scores.get("mid2"), Some(&0));
+    assert_eq!(scores.get("leaf1"), Some(&0));
+    assert_eq!(scores.get("through-done"), Some(&0));
+    assert!(!scores.contains_key("done-gate"));
+}
+
+#[test]
+fn priority_sort_actives_first_then_score_then_done() {
+    let mut scores = std::collections::HashMap::new();
+    scores.insert("big-gateway".to_string(), 5);
+    scores.insert("small".to_string(), 1);
+    scores.insert("nothing".to_string(), 0);
+
+    let p = |name: &str, status: &str, id: i64| Plan {
+        id,
+        name: name.into(),
+        title: String::new(),
+        branch: String::new(),
+        status: status.into(),
+        done_at: String::new(),
+        merge_commit: String::new(),
+        goal: String::new(),
+        context: String::new(),
+        definition_of_done: String::new(),
+        review_type: "none".into(),
+    };
+    let plans = vec![
+        p("small", "pending", 4),
+        p("shipped", "done", 2),
+        p("wip", "in_progress", 3),
+        p("nothing", "pending", 5),
+        p("big-gateway", "pending", 6),
+    ];
+    let order: Vec<String> = db::priority_sort(plans, &scores)
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    // Active first (id asc), pending by score desc (id asc on ties),
+    // done last.
+    assert_eq!(
+        order,
+        vec!["wip", "big-gateway", "small", "nothing", "shipped"]
+    );
 }
 
 #[test]
@@ -488,6 +652,8 @@ fn adopt_imports_folders_and_cleans_up() {
 
     let conn = db::open(&project.db_path()).unwrap();
     let p = db::get(&conn, "legacy-plan").unwrap().unwrap();
+    assert!(p.id > 0, "migrated legacy rows carry stable ids");
+    assert!(p.done_at.is_empty());
     assert_eq!(p.goal, "Make the thing work.");
     assert_eq!(p.definition_of_done, "- Tests pass.\n- Deep review passes.");
     assert_eq!(p.review_type, "deep");
@@ -964,7 +1130,6 @@ fn populated_db() -> rusqlite::Connection {
         "base",
         &Patch {
             status: Some("done"),
-            order: Some(1),
             merge_commit: Some("abc1234"),
             ..Default::default()
         },
@@ -975,7 +1140,6 @@ fn populated_db() -> rusqlite::Connection {
         "follower",
         &Patch {
             status: Some("in_progress"),
-            order: Some(2),
             ..Default::default()
         },
     )
@@ -1044,4 +1208,154 @@ fn import_refuses_nonempty_registry_without_force() {
     snapshot::import(&target, &snap, true).unwrap();
     assert!(db::get(&target, "occupied").unwrap().is_none());
     assert_eq!(db::list(&target, None).unwrap().len(), 1);
+}
+
+// ---------- pre-id table migration ----------
+
+/// A registry in the pre-id shape: identity = name, ordering =
+/// sort_order, no done_at. `db::open` must rebuild it in place and keep
+/// every row, edge, todo, and note.
+#[test]
+fn migration_rebuilds_pre_id_table_and_keeps_everything() {
+    let dir = std::env::temp_dir().join(format!("mind-migrate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("plans.db");
+    let old = rusqlite::Connection::open(&db_path).unwrap();
+    old.execute_batch(
+        "CREATE TABLE plans(
+           name TEXT PRIMARY KEY, title TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '',
+           status TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0,
+           merge_commit TEXT NOT NULL DEFAULT '', goal TEXT NOT NULL DEFAULT '',
+           context TEXT NOT NULL DEFAULT '', definition_of_done TEXT NOT NULL DEFAULT '',
+           review_type TEXT NOT NULL DEFAULT 'deep',
+           created_at TEXT NOT NULL DEFAULT (datetime('now')),
+           updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE plan_deps(
+           plan TEXT NOT NULL REFERENCES plans(name) ON DELETE CASCADE,
+           depends_on TEXT NOT NULL REFERENCES plans(name) ON DELETE CASCADE,
+           PRIMARY KEY(plan, depends_on));
+         CREATE TABLE plan_todos(
+           id INTEGER PRIMARY KEY AUTOINCREMENT, plan TEXT NOT NULL REFERENCES plans(name),
+           text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+           sort_order INTEGER NOT NULL DEFAULT 0,
+           created_at TEXT NOT NULL DEFAULT (datetime('now')),
+           updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE plan_notes(
+           id INTEGER PRIMARY KEY AUTOINCREMENT, plan TEXT NOT NULL REFERENCES plans(name),
+           text TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         INSERT INTO plans(name, title, branch, status, sort_order, goal)
+           VALUES('first', 'First plan', 'feat/first', 'pending', 2, 'goal one');
+         INSERT INTO plans(name, title, branch, status, sort_order, merge_commit)
+           VALUES('second', 'Second plan', '', 'done', 1, 'abc1234');
+         INSERT INTO plan_deps VALUES('first', 'second');
+         INSERT INTO plan_todos(plan, text, sort_order) VALUES('first', 'a step', 1);
+         INSERT INTO plan_notes(plan, text) VALUES('first', 'a note');",
+    )
+    .unwrap();
+    drop(old);
+
+    let conn = db::open(&db_path).unwrap();
+
+    // The old column is gone, the new shape is in place.
+    let mut stmt = conn.prepare("PRAGMA table_info(plans)").unwrap();
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(!cols.iter().any(|c| c == "sort_order"));
+    assert!(cols.iter().any(|c| c == "id"));
+    assert!(cols.iter().any(|c| c == "done_at"));
+
+    // Rows survived with deterministic ids (created_at ties, so name
+    // breaks them): first < second.
+    let list = db::list(&conn, None).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].name, "first");
+    assert_eq!(list[1].name, "second");
+    assert!(list[0].id < list[1].id);
+    assert!(list.iter().all(|p| p.done_at.is_empty()));
+    assert_eq!(list[1].merge_commit, "abc1234");
+    assert_eq!(list[0].goal, "goal one");
+
+    // Graph, todos, and notes survived the rebuild.
+    assert_eq!(db::deps_of(&conn, "first").unwrap(), vec!["second"]);
+    assert_eq!(db::todos_of(&conn, "first").unwrap().len(), 1);
+    assert_eq!(db::notes_of(&conn, "first").unwrap().len(), 1);
+
+    // The registry keeps working: new rows continue past the migrated ids.
+    db::insert(&conn, &plan("third", "pending")).unwrap();
+    let third = db::get(&conn, "third").unwrap().unwrap();
+    assert!(third.id > list[1].id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- version 1 snapshot import ----------
+
+#[test]
+fn v1_snapshot_imports_with_ids_in_file_order() {
+    // Hand-written v1 file: `order` fields, no id, no done_at.
+    let v1 = "\
+version: 1
+plans:
+  - name: old-base
+    title: Old base
+    branch: ''
+    status: done
+    order: 1
+    merge_commit: abc1234
+    goal: goal base
+    context: ''
+    definition_of_done: ''
+    review_type: deep
+    created_at: '2026-01-01 00:00:00'
+    updated_at: '2026-01-02 00:00:00'
+    todos: []
+    notes: []
+  - name: old-follower
+    title: Old follower
+    branch: feat/old-follower
+    status: pending
+    order: 2
+    merge_commit: ''
+    goal: ''
+    context: ''
+    definition_of_done: ''
+    review_type: none
+    created_at: '2026-01-01 00:00:00'
+    updated_at: '2026-01-02 00:00:00'
+    depends_on:
+      - old-base
+    todos:
+      - id: 1
+        text: a step
+        status: pending
+        order: 1
+        created_at: '2026-01-01 00:00:00'
+        updated_at: '2026-01-01 00:00:00'
+    notes: []
+";
+    let snap = snapshot::from_yaml(v1).unwrap();
+    assert_eq!(snap.version, snapshot::SNAPSHOT_VERSION);
+    let target = memory_db();
+    snapshot::import(&target, &snap, false).unwrap();
+
+    let list = db::list(&target, None).unwrap();
+    assert_eq!(list.len(), 2);
+    // File order becomes id order; done_at stays empty (v1 has no dates).
+    assert_eq!(list[0].name, "old-base");
+    assert_eq!(list[0].id, 1);
+    assert!(list[0].done_at.is_empty());
+    assert_eq!(list[1].name, "old-follower");
+    assert_eq!(list[1].id, 2);
+    assert_eq!(db::deps_of(&target, "old-follower").unwrap(), vec!["old-base"]);
+    assert_eq!(db::todos_of(&target, "old-follower").unwrap().len(), 1);
+
+    // The restored registry exports as a clean v2 file: ids and done_at
+    // in, plan order out.
+    let yaml = snapshot::to_yaml(&snapshot::export(&target).unwrap()).unwrap();
+    assert!(yaml.contains("version: 2"));
+    assert!(yaml.contains("id: 1"));
+    assert!(yaml.contains("done_at: ''"));
 }

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{self, Plan};
 
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,11 +24,15 @@ pub struct Snapshot {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanEntry {
+    pub id: i64,
     pub name: String,
     pub title: String,
     pub branch: String,
     pub status: String,
-    pub order: i64,
+    /// Empty for open plans and for v1-era rows: done dates started with
+    /// snapshot version 2, no backfill.
+    #[serde(default)]
+    pub done_at: String,
     pub merge_commit: String,
     pub goal: String,
     pub context: String,
@@ -42,6 +46,74 @@ pub struct PlanEntry {
     pub todos: Vec<TodoEntry>,
     #[serde(default)]
     pub notes: Vec<NoteEntry>,
+}
+
+/// Pre-id snapshot shape (version 1): plans carried a mutable `order`
+/// and no id. Accepted on import for portability; ids are assigned in
+/// file order, which the v1 exporter wrote in `order`. `order` itself is
+/// dead on arrival — kept only so the v1 schema parses.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct SnapshotV1 {
+    version: u32,
+    plans: Vec<PlanEntryV1>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct PlanEntryV1 {
+    name: String,
+    title: String,
+    branch: String,
+    status: String,
+    order: i64,
+    merge_commit: String,
+    goal: String,
+    context: String,
+    definition_of_done: String,
+    review_type: String,
+    created_at: String,
+    updated_at: String,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    todos: Vec<TodoEntry>,
+    #[serde(default)]
+    notes: Vec<NoteEntry>,
+}
+
+impl From<SnapshotV1> for Snapshot {
+    fn from(old: SnapshotV1) -> Self {
+        let plans = old
+            .plans
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| PlanEntry {
+                id: (i + 1) as i64,
+                name: p.name,
+                title: p.title,
+                branch: p.branch,
+                status: p.status,
+                done_at: String::new(),
+                merge_commit: p.merge_commit,
+                goal: p.goal,
+                context: p.context,
+                definition_of_done: p.definition_of_done,
+                review_type: p.review_type,
+                created_at: p.created_at,
+                updated_at: p.updated_at,
+                depends_on: p.depends_on,
+                todos: p.todos,
+                notes: p.notes,
+            })
+            .collect();
+        Snapshot {
+            version: SNAPSHOT_VERSION,
+            plans,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -109,6 +181,7 @@ fn export_plan(conn: &Connection, plan: Plan) -> anyhow::Result<PlanEntry> {
         })
         .collect();
     Ok(PlanEntry {
+        id: plan.id,
         depends_on: db::deps_of(conn, &plan.name)?,
         todos,
         notes,
@@ -118,7 +191,7 @@ fn export_plan(conn: &Connection, plan: Plan) -> anyhow::Result<PlanEntry> {
         title: plan.title,
         branch: plan.branch,
         status: plan.status,
-        order: plan.sort_order,
+        done_at: plan.done_at,
         merge_commit: plan.merge_commit,
         goal: plan.goal,
         context: plan.context,
@@ -132,10 +205,27 @@ pub fn to_yaml(snapshot: &Snapshot) -> anyhow::Result<String> {
     serde_yaml::to_string(snapshot).context("serialize snapshot")
 }
 
-/// Parse a snapshot file. Unknown fields are a hard error: a same-version
-/// snapshot must be fully understood, not silently truncated.
+/// Parse a snapshot file. Version 2 is the current shape; version 1
+/// files (mutable `order`, no ids) convert with ids assigned in file
+/// order. Unknown fields are a hard error: a same-version snapshot must
+/// be fully understood, not silently truncated.
 pub fn from_yaml(raw: &str) -> anyhow::Result<Snapshot> {
-    serde_yaml::from_str(raw).context("parse snapshot")
+    let value: serde_yaml::Value = serde_yaml::from_str(raw).context("parse snapshot")?;
+    let version = value
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .context("snapshot carries no version")? as u32;
+    match version {
+        SNAPSHOT_VERSION => {
+            serde_yaml::from_value(value).context("parse snapshot")
+        }
+        1 => {
+            let old: SnapshotV1 =
+                serde_yaml::from_value(value).context("parse version 1 snapshot")?;
+            Ok(old.into())
+        }
+        other => bail!("unsupported snapshot version {other} (expected {SNAPSHOT_VERSION})"),
+    }
 }
 
 /// Read a snapshot from disk.
@@ -180,11 +270,12 @@ pub fn import(conn: &Connection, snapshot: &Snapshot, force: bool) -> anyhow::Re
         conn.execute("DELETE FROM plans", [])?;
         for entry in &snapshot.plans {
             let plan = Plan {
+                id: entry.id,
                 name: entry.name.clone(),
                 title: entry.title.clone(),
                 branch: entry.branch.clone(),
                 status: entry.status.clone(),
-                sort_order: entry.order,
+                done_at: entry.done_at.clone(),
                 merge_commit: entry.merge_commit.clone(),
                 goal: entry.goal.clone(),
                 context: entry.context.clone(),
@@ -225,6 +316,7 @@ pub fn import(conn: &Connection, snapshot: &Snapshot, force: bool) -> anyhow::Re
         for entry in &snapshot.plans {
             db::set_deps(conn, &entry.name, &entry.depends_on)?;
         }
+        resync_sequence(conn, "plans")?;
         resync_sequence(conn, "plan_todos")?;
         resync_sequence(conn, "plan_notes")?;
         Ok(())

@@ -18,8 +18,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Plans by run order. Defaults to work in flight; finished plans need
-    /// --all or an explicit --status.
+    /// Plans in board order: active work first, pending by unlock score,
+    /// done work hidden unless --all. `--after-id` keeps only plans with
+    /// a higher id — "everything after plan X".
     Board {
         /// Only plans with this status.
         #[arg(long)]
@@ -27,6 +28,9 @@ enum Cmd {
         /// Include finished work.
         #[arg(long)]
         all: bool,
+        /// Only plans whose stable id is greater than this.
+        #[arg(long = "after-id")]
+        after_id: Option<i64>,
     },
     /// Dependency graph. Without a plan: the active work, skipping edges
     /// between finished plans. With a plan: its direct dependencies and
@@ -47,8 +51,14 @@ enum Cmd {
     /// Up to 10 matching plans: full detail per hit. More: compact hit
     /// table plus one why: line per hit.
     Search { query: String },
-    /// Pending plans whose every dependency is done.
-    Ready,
+    /// Pending plans whose every dependency is done, gateway plans
+    /// first: highest unlock score, lowest id on ties. `--after-id`
+    /// keeps only plans with a higher id.
+    Ready {
+        /// Only plans whose stable id is greater than this.
+        #[arg(long = "after-id")]
+        after_id: Option<i64>,
+    },
     Add {
         name: String,
         title: String,
@@ -66,8 +76,6 @@ enum Cmd {
         status: String,
         #[arg(long = "depends-on")]
         depends_on: Vec<String>,
-        #[arg(long)]
-        after: Option<i64>,
     },
     Update {
         name: String,
@@ -202,8 +210,15 @@ fn real_main() -> anyhow::Result<()> {
     let (project, conn) = open_project()?;
 
     match &cli.cmd {
-        Cmd::Board { status, all } => {
+        Cmd::Board {
+            status,
+            all,
+            after_id,
+        } => {
             let mut plans = db::list(&conn, status.as_deref())?;
+            if let Some(min) = after_id {
+                plans.retain(|p| p.id > *min);
+            }
             if status.is_none() && !*all {
                 let total = plans.len();
                 plans.retain(|p| p.status != "done");
@@ -212,14 +227,15 @@ fn real_main() -> anyhow::Result<()> {
                     println!("{hidden} done plans hidden; use --all to show them\n");
                 }
             }
-            plans.sort_by_key(|p| p.sort_order);
+            let scores = db::unlock_scores(&conn)?;
+            let plans = db::priority_sort(plans, &scores);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&plans)?);
                 return Ok(());
             }
             println!(
-                "{:<4} {:<24} {:<12} {:<22} TITLE",
-                "#", "NAME", "STATUS", "DEPENDS ON"
+                "{:<6} {:<24} {:<12} {:<10} {:<22} TITLE",
+                "#", "NAME", "STATUS", "UNLOCKS", "DEPENDS ON"
             );
             for p in &plans {
                 let deps = db::deps_of(&conn, &p.name)?.join(",");
@@ -228,11 +244,17 @@ fn real_main() -> anyhow::Result<()> {
                 } else {
                     deps
                 };
+                let unlocks = match p.status.as_str() {
+                    "done" if p.done_at.is_empty() => "done".to_string(),
+                    "done" => p.done_at.clone(),
+                    _ => scores.get(&p.name).copied().unwrap_or(0).to_string(),
+                };
                 println!(
-                    "{:<4} {} {:<24} {:<22} {}",
-                    p.sort_order,
+                    "{:<6} {} {:<24} {:<10} {:<22} {}",
+                    p.id,
                     tools::glyphs(&p.status),
                     p.name,
+                    unlocks,
                     deps,
                     p.title
                 );
@@ -351,14 +373,26 @@ fn real_main() -> anyhow::Result<()> {
             println!("{}", tools::search_impl(&project, query)?);
         }
 
-        Cmd::Ready => {
-            let plans = db::ready(&conn)?;
+        Cmd::Ready { after_id } => {
+            let scores = db::unlock_scores(&conn)?;
+            let mut plans = db::ready(&conn)?;
+            if let Some(min) = after_id {
+                plans.retain(|p| p.id > *min);
+            }
+            let plans = db::priority_sort(plans, &scores);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&plans)?);
                 return Ok(());
             }
             for p in &plans {
-                println!("{} {} — {}", tools::glyphs(&p.status), p.name, p.title);
+                let score = scores.get(&p.name).copied().unwrap_or(0);
+                println!(
+                    "{} {} — unlocks {} — {}",
+                    tools::glyphs(&p.status),
+                    p.name,
+                    score,
+                    p.title
+                );
             }
             if plans.is_empty() {
                 println!("nothing ready; everything is blocked or done");
@@ -375,7 +409,6 @@ fn real_main() -> anyhow::Result<()> {
             review_type,
             status,
             depends_on,
-            after,
         } => {
             // Validate everything before writing: a rejected add must not
             // leave a half-created plan behind.
@@ -385,16 +418,13 @@ fn real_main() -> anyhow::Result<()> {
                 }
             }
             db::with_immediate(&conn, |conn| {
-                let order = match after {
-                    Some(prev) => prev + 1,
-                    None => db::next_order(conn)?,
-                };
                 let plan = db::Plan {
+                    id: 0, // AUTOINCREMENT assigns the next stable id.
                     name: name.clone(),
                     title: title.clone(),
                     branch: branch.clone().unwrap_or_default(),
                     status: status.clone(),
-                    sort_order: order,
+                    done_at: String::new(),
                     merge_commit: String::new(),
                     goal: goal.clone().unwrap_or_default(),
                     context: context.clone().unwrap_or_default(),
@@ -407,7 +437,8 @@ fn real_main() -> anyhow::Result<()> {
                 }
                 Ok(())
             })?;
-            println!("added {name}");
+            let id = db::get(&conn, name)?.map(|p| p.id).unwrap_or(0);
+            println!("added {name} (id {id})");
         }
 
         Cmd::Update {
@@ -426,7 +457,6 @@ fn real_main() -> anyhow::Result<()> {
                 title: None,
                 branch: branch.as_deref(),
                 status: status.as_deref(),
-                order: None,
                 merge_commit: merge_commit.as_deref(),
                 goal: goal.as_deref(),
                 context: context.as_deref(),

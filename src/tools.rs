@@ -24,21 +24,34 @@ pub fn glyphs(status: &str) -> &'static str {
     }
 }
 
-fn render_board(plans: &[db::Plan], deps: &[(String, String)]) -> String {
-    let mut out =
-        String::from("| Name | Status | Order | Depends on | Goal |\n|---|---|---|---|---|\n");
+/// Markdown board. `scores` drives the Unlocks column; done rows show
+/// their completion date there instead — they unlock nothing.
+fn render_board(
+    plans: &[db::Plan],
+    deps: &[(String, String)],
+    scores: &std::collections::HashMap<String, i64>,
+) -> String {
+    let mut out = String::from(
+        "| Id | Name | Status | Unlocks | Depends on | Goal |\n|---|---|---|---|---|---|\n",
+    );
     for p in plans {
         let dep_list: Vec<&str> = deps
             .iter()
             .filter(|(a, _)| a == &p.name)
             .map(|(_, b)| b.as_str())
             .collect();
+        let unlocks = match p.status.as_str() {
+            "done" if p.done_at.is_empty() => "done".to_string(),
+            "done" => p.done_at.clone(),
+            _ => scores.get(&p.name).copied().unwrap_or(0).to_string(),
+        };
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} |",
+            p.id,
             p.name,
             p.status,
-            p.sort_order,
+            unlocks,
             if dep_list.is_empty() {
                 "—".into()
             } else {
@@ -53,8 +66,9 @@ fn render_board(plans: &[db::Plan], deps: &[(String, String)]) -> String {
 /// Board-style table for search hits. Same columns as the board, but the
 /// status column carries the glyph so done work stands out.
 fn render_hit_table(plans: &[db::Plan], deps: &[(String, String)]) -> String {
-    let mut out =
-        String::from("| Name | Status | Order | Depends on | Goal |\n|---|---|---|---|---|\n");
+    let mut out = String::from(
+        "| Name | Status | Id | Depends on | Goal |\n|---|---|---|---|---|\n",
+    );
     for p in plans {
         let dep_list: Vec<&str> = deps
             .iter()
@@ -67,7 +81,7 @@ fn render_hit_table(plans: &[db::Plan], deps: &[(String, String)]) -> String {
             p.name,
             glyphs(&p.status),
             p.status,
-            p.sort_order,
+            p.id,
             if dep_list.is_empty() {
                 "—".into()
             } else {
@@ -162,11 +176,13 @@ pub fn render_detail(
         }
     };
     let mut out = format!("# {} — {}\n\n", p.name, p.title);
-    let _ = write!(out, "- status: {}\n- review: {}\n", p.status, p.review_type);
+    let _ = write!(out, "- id: {}\n- status: {}\n- review: {}\n", p.id, p.status, p.review_type);
     if !p.branch.is_empty() {
         let _ = writeln!(out, "- branch: {}", p.branch);
     }
-    let _ = writeln!(out, "- order: {}", p.sort_order);
+    if !p.done_at.is_empty() {
+        let _ = writeln!(out, "- done: {}", p.done_at);
+    }
     if !p.merge_commit.is_empty() {
         let _ = writeln!(out, "- merge_commit: {}", p.merge_commit);
     }
@@ -300,7 +316,10 @@ pub fn show_impl(
         "tree" => Ok(render_tree(&plans, &edges) + &footer),
         // Mermaid renders the full edge graph; no filter, no footer.
         "mermaid" => Ok(render_mermaid(&edges)),
-        _ => Ok(render_board(&plans, &edges) + &footer),
+        _ => {
+            let scores = db::unlock_scores(&conn)?;
+            Ok(render_board(&db::priority_sort(plans, &scores), &edges, &scores) + &footer)
+        }
     }
 }
 
@@ -433,10 +452,11 @@ pub fn render_todo_list(plan: &str, todos: &[db::Todo], status: Option<&str>, al
 
 pub fn ready_impl(project: &Project) -> anyhow::Result<String> {
     let conn = project.open_registry()?;
-    let ready = db::ready(&conn)?;
+    let scores = db::unlock_scores(&conn)?;
+    let ready = db::priority_sort(db::ready(&conn)?, &scores);
     if ready.is_empty() {
         return Ok("Nothing is unblocked right now.".to_string());
     }
-    Ok(render_board(&ready, &db::all_edges(&conn)?))
+    Ok(render_board(&ready, &db::all_edges(&conn)?, &scores))
 }
 

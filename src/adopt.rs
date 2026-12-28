@@ -221,7 +221,6 @@ fn import_folder(
                 title: None,
                 branch: None,
                 status: None,
-                order: None,
                 merge_commit: None,
                 goal: goal.as_deref(),
                 context: context.as_deref(),

@@ -60,11 +60,12 @@ pub fn git_repo(tag: &str, url: &str) -> PathBuf {
 
 pub fn plan_row(name: &str) -> db::Plan {
     db::Plan {
+        id: 0,
         name: name.to_string(),
         title: format!("title of {name}"),
         branch: format!("feat/{name}"),
         status: "pending".into(),
-        sort_order: 1,
+        done_at: String::new(),
         merge_commit: String::new(),
         goal: String::new(),
         context: String::new(),
