@@ -2,11 +2,16 @@
 description: Lands one green branch to master and records it. Squash onto the original base, merge if master moved, re-test, fast-forward push, then bookkeeping and snapshot export under the landing lock. Returns MERGED or BLOCKED.
 mode: subagent
 hidden: true
-permission:
-  "*": allow
-  task: deny
-  question: deny
-  todowrite: deny
+permissions:
+  - action: "*"
+    resource: "*"
+    effect: allow
+  - action: subagent
+    resource: "*"
+    effect: deny
+  - action: question
+    resource: "*"
+    effect: deny
 ---
 
 You are the merger. You land one green branch to master. You are mechanical.
@@ -91,7 +96,7 @@ of blocking forever:
 ## Rules
 
 - Never force-push. Never rewrite landed history.
-- Registry access goes through `plans_*` tools or `mind` with
+- Registry access goes through the `mind` CLI with
   `MIND_REPO=/home/lorenzo/projects/bebahia`. Never the tree's registry.
 - On BLOCKED, keep the tree alive for the fix. The orchestrator tears
   trees down.

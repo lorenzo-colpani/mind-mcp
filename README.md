@@ -23,12 +23,14 @@ cargo install --path . --bin mind
 `cd` into a project, then:
 
 ```sh
-mind board              # active plans, by run order
-mind board --all        # include finished work
+mind board              # open work: active first, pending by unlock score
+mind board --all        # include finished work, with done dates
+mind board --after-id 42    # only plans with id > 42
 mind tree               # graph of active work
-mind show <plan>        # full record: goal, context, DoD, todos, notes
+mind show <plan>        # full record: id, goal, context, DoD, todos, notes
 mind search "query"     # substring across plans, notes, todos; 10 hits or fewer renders full records
-mind ready              # unblocked plans
+mind ready              # unblocked plans, gateway plans first
+mind ready --after-id 42    # unblocked plans with id > 42
 mind add <name> "<title>" --goal "..." --definition-of-done "..."
 mind update <name> --status done --merge-commit abc1234
 mind todo list <plan>   # open todos (in_progress, pending); --all adds done
@@ -44,11 +46,20 @@ Add `--json` to read commands for scripting.
 
 ## Plan shape
 
-A plan record: `title`, `goal`, `context`, `definition_of_done`,
-`review_type` (`deep|quick|none`), `branch`, `status`
-(`pending|in_progress|partial|done`), `merge_commit`, run `order`,
-`depends_on`. Steps live as todos (`pending|in_progress|done`). Decisions,
-findings, and open points go to the plan's append-only notes.
+A plan record: a stable `id` (assigned once, never reused), `title`,
+`goal`, `context`, `definition_of_done`, `review_type`
+(`deep|quick|none`), `branch`, `status`
+(`pending|in_progress|partial|done`), an automatic `done_at` stamp
+(set on the done transition, cleared on reopen), `merge_commit`, and
+`depends_on`. Steps live as todos (`pending|in_progress|done`).
+Decisions, findings, and open points go to the plan's append-only
+notes.
+
+There is no manual ordering. The name is the mutation handle; the id is
+the short reference. Run priority derives from the graph: active work
+first, pending plans by unlock score (how many not-done plans a
+completion makes reachable), lowest id on ties, done work last. To
+sequence work, declare real blockers with `--depends-on`.
 
 ## First run on an old project
 
