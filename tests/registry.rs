@@ -241,6 +241,81 @@ fn adding_origin_later_refuses_to_fork() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// ---------- note edit and remove ----------
+
+#[test]
+fn note_edit_rewrites_text_in_place_and_keeps_created_at() {
+    let home = state_home("note-edit");
+    let repo = tmp_dir("note-edit");
+    let conn = project_for(&repo, &home).open_registry().unwrap();
+    db::insert(&conn, &plan_row("legal")).unwrap();
+    let id = db::note_add(&conn, "legal", "the private wording").unwrap();
+    let before = db::notes_of(&conn, "legal").unwrap();
+
+    db::note_edit(&conn, "legal", id, "the owner reviews the wording").unwrap();
+
+    let notes = db::notes_of(&conn, "legal").unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].id, id);
+    assert_eq!(notes[0].text, "the owner reviews the wording");
+    // The log stays honest: created_at pins when the note was written.
+    assert_eq!(notes[0].created_at, before[0].created_at);
+
+    // The snapshot carries the new wording and only the surviving note.
+    let snap_path = repo.join("snap.yaml");
+    snapshot::write(snap_path.to_str().unwrap(), &snapshot::export(&conn).unwrap()).unwrap();
+    let yaml = std::fs::read_to_string(&snap_path).unwrap();
+    assert!(yaml.contains("the owner reviews the wording"));
+    assert!(!yaml.contains("the private wording"));
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn note_remove_deletes_the_row_and_the_export_drops_it() {
+    let home = state_home("note-remove");
+    let repo = tmp_dir("note-remove");
+    let conn = project_for(&repo, &home).open_registry().unwrap();
+    db::insert(&conn, &plan_row("legal")).unwrap();
+    db::note_add(&conn, "legal", "keep me").unwrap();
+    let gone = db::note_add(&conn, "legal", "revenue figure is removed").unwrap();
+
+    db::note_remove(&conn, "legal", gone).unwrap();
+
+    let notes = db::notes_of(&conn, "legal").unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].text, "keep me");
+    let snap_path = repo.join("snap.yaml");
+    snapshot::write(snap_path.to_str().unwrap(), &snapshot::export(&conn).unwrap()).unwrap();
+    let yaml = std::fs::read_to_string(&snap_path).unwrap();
+    assert!(!yaml.contains("revenue figure"));
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn note_edit_and_remove_refuse_wrong_plan_and_unknown_id() {
+    let home = state_home("note-guard");
+    let repo = tmp_dir("note-guard");
+    let conn = project_for(&repo, &home).open_registry().unwrap();
+    db::insert(&conn, &plan_row("legal")).unwrap();
+    db::insert(&conn, &plan_row("other")).unwrap();
+    let id = db::note_add(&conn, "legal", "a decision").unwrap();
+
+    let err = db::note_edit(&conn, "other", id, "hijack").unwrap_err().to_string();
+    assert_eq!(err, format!("note {id} belongs to plan 'legal', not 'other'"));
+    let err = db::note_remove(&conn, "other", id).unwrap_err().to_string();
+    assert_eq!(err, format!("note {id} belongs to plan 'legal', not 'other'"));
+    let err = db::note_edit(&conn, "legal", 99999, "ghost").unwrap_err().to_string();
+    assert_eq!(err, "unknown note id 99999");
+    let err = db::note_remove(&conn, "legal", 99999).unwrap_err().to_string();
+    assert_eq!(err, "unknown note id 99999");
+    // Every refusal left the row untouched.
+    assert_eq!(db::notes_of(&conn, "legal").unwrap()[0].text, "a decision");
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 // ---------- portability against the new home ----------
 
 #[test]

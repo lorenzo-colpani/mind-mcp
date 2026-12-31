@@ -108,8 +108,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TodoCmd,
     },
-    /// Appends a note to a plan's log.
-    Note { plan: String, text: String },
+    /// Per-plan notes: append, edit in place, remove.
+    Note {
+        #[command(subcommand)]
+        cmd: NoteCmd,
+    },
     /// Portable YAML snapshot of the whole registry. Deterministic: the
     /// same state always produces the same bytes.
     Export {
@@ -156,6 +159,22 @@ enum TodoCmd {
     Remove {
         id: i64,
     },
+}
+
+#[derive(Subcommand)]
+enum NoteCmd {
+    /// Appends a note to a plan's log.
+    Add { plan: String, text: String },
+    /// Rewrites a note in place; created_at is kept.
+    Edit {
+        plan: String,
+        id: i64,
+        /// Replacement text.
+        #[arg(long)]
+        text: String,
+    },
+    /// Deletes the note row.
+    Remove { plan: String, id: i64 },
 }
 
 fn open_project() -> anyhow::Result<(Project, rusqlite::Connection)> {
@@ -539,10 +558,20 @@ fn real_main() -> anyhow::Result<()> {
             }
         },
 
-        Cmd::Note { plan, text } => {
-            let id = db::note_add(&conn, plan, text)?;
-            println!("note {id} added to {plan}");
-        }
+        Cmd::Note { cmd } => match cmd {
+            NoteCmd::Add { plan, text } => {
+                let id = db::note_add(&conn, plan, text)?;
+                println!("note {id} added to {plan}");
+            }
+            NoteCmd::Edit { plan, id, text } => {
+                db::note_edit(&conn, plan, *id, text)?;
+                println!("note {id} edited");
+            }
+            NoteCmd::Remove { plan, id } => {
+                db::note_remove(&conn, plan, *id)?;
+                println!("note {id} removed");
+            }
+        },
 
         Cmd::Export { path } => {
             let snap = snapshot::export(&conn)?;

@@ -27,7 +27,7 @@ You are the plan executor. You run one plan fully and autonomously.
 
 - Work steps in order from `mind todo list <plan>`.
 - For each step: set `in_progress` with `mind todo edit <id> --status in_progress` before you start. Set `done` with `--status done` when finished. Never skip a state.
-- Log decisions and findings with `mind note <plan> "finding"` as you go.
+- Log decisions and findings with `mind note add <plan> "finding"` as you go.
 - Verify each step. `devctl test` is the only test path. Never touch the dev database.
 - Commit per finished step: Conventional Commits, push after every commit.
 - If the plan touches rendered pages, run the devctl browser pass: seed data, walk the flows, fix defects before review.

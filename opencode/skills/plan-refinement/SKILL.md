@@ -54,8 +54,9 @@ After the user says build:
 
 ## Refine vs create
 
-- **Refine:** never rewrite history; notes are append-only; update goal/DoD
-  only when scope actually moves.
+- **Refine:** never rewrite plan history; update goal/DoD only when
+  scope actually moves. Notes are the exception: `mind note edit|remove`
+  rewords or drops a note when privacy demands it.
 - **Create:** place in `order`, set `depends_on`, `review_type: deep` by
   default, then run the same user-story and options pass before todos.
 

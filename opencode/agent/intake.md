@@ -101,8 +101,9 @@ Create one complete plan per topic:
 2. `mind update <name> --definition-of-done "..."`: behavioral. "A user
    can do X; the screen shows Y." A devctl browser pass belongs in every
    DoD that touches rendered pages.
-3. `mind note <plan> "..."` — decisions, rejected alternatives, verified
-   facts. Append-only.
+3. `mind note add <plan> "..."` — decisions, rejected alternatives, verified
+   facts. Edit or remove with `mind note edit|remove <plan> <id>` when
+   wording must change or private text must not survive into the export.
 4. `mind todo add <plan> "..."` — ordered steps. Each todo names file
    paths and is verifiable. The last todo is always the close-out:
    browser pass where the plan touches pages, `devctl test` green,

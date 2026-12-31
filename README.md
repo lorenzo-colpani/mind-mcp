@@ -35,7 +35,9 @@ mind add <name> "<title>" --goal "..." --definition-of-done "..."
 mind update <name> --status done --merge-commit abc1234
 mind todo list <plan>   # open todos (in_progress, pending); --all adds done
 mind todo add <plan> "step" / mind todo edit <id> --status done
-mind note <plan> "decision or finding"
+mind note add <plan> "decision or finding"
+mind note edit <plan> <id> --text "new wording"   # rewrite in place
+mind note remove <plan> <id>   # delete the row
 mind rename <old-name> <new-name>   # deps, todos, notes follow
 mind remove <name>
 mind export [path]      # deterministic YAML snapshot (plans-export.yaml)
@@ -52,8 +54,9 @@ A plan record: a stable `id` (assigned once, never reused), `title`,
 (`pending|in_progress|partial|done`), an automatic `done_at` stamp
 (set on the done transition, cleared on reopen), `merge_commit`, and
 `depends_on`. Steps live as todos (`pending|in_progress|done`).
-Decisions, findings, and open points go to the plan's append-only
-notes.
+Decisions, findings, and open points go to the plan's notes. `mind
+note edit|remove <plan> <id>` rewords or drops a note — privacy beats
+history when wording must not survive into the export.
 
 There is no manual ordering. The name is the mutation handle; the id is
 the short reference. Run priority derives from the graph: active work

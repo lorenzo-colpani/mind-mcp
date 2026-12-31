@@ -39,13 +39,14 @@ mind update <name> --status in_progress
 mind todo list <name>
 mind todo edit <id> --status in_progress    # before you start a step
 mind todo edit <id> --status done           # when it is finished
-mind note <name> "decision, finding, or open point"
+mind note add <name> "decision, finding, or open point"
 ```
 
 - Steps live in the registry, not in a session todo list. Never skip a
   status.
-- Notes are append-only. Decisions, rejected alternatives, and verified
-  facts go there as they happen — the next reader needs them.
+- Notes carry the decisions, rejected alternatives, and verified facts
+  as they happen — the next reader needs them. `mind note edit|remove`
+  rewords or drops a note when privacy demands it.
 - Everything persists in the registry: no side files, no discussion.md.
 
 ## Finish a plan

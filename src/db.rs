@@ -852,6 +852,48 @@ pub fn note_add(conn: &Connection, plan: &str, text: &str) -> anyhow::Result<i64
     Ok(conn.last_insert_rowid())
 }
 
+/// Owner plan of a note row; names the reason when the id is unknown.
+fn note_plan(conn: &Connection, id: i64) -> anyhow::Result<String> {
+    conn.query_row(
+        "SELECT plan FROM plan_notes WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )
+    .map_err(|err| match err {
+        rusqlite::Error::QueryReturnedNoRows => anyhow::anyhow!("unknown note id {id}"),
+        other => other.into(),
+    })
+}
+
+/// Refuses when `id` is unknown or lives under a different plan.
+fn note_guard(conn: &Connection, plan: &str, id: i64) -> anyhow::Result<()> {
+    let owner = note_plan(conn, id)?;
+    anyhow::ensure!(
+        owner == plan,
+        "note {id} belongs to plan '{owner}', not '{plan}'"
+    );
+    Ok(())
+}
+
+/// Rewrites a note's text in place; `created_at` is kept.
+pub fn note_edit(conn: &Connection, plan: &str, id: i64, text: &str) -> anyhow::Result<()> {
+    note_guard(conn, plan, id)?;
+    let changed = conn.execute(
+        "UPDATE plan_notes SET text = ?1 WHERE id = ?2",
+        params![text, id],
+    )?;
+    anyhow::ensure!(changed == 1, "note {id} vanished during edit");
+    Ok(())
+}
+
+/// Deletes the note row.
+pub fn note_remove(conn: &Connection, plan: &str, id: i64) -> anyhow::Result<()> {
+    note_guard(conn, plan, id)?;
+    let changed = conn.execute("DELETE FROM plan_notes WHERE id = ?1", params![id])?;
+    anyhow::ensure!(changed == 1, "note {id} vanished during remove");
+    Ok(())
+}
+
 pub fn notes_of(conn: &Connection, plan: &str) -> anyhow::Result<Vec<Note>> {
     let mut stmt = conn
         .prepare("SELECT id, plan, text, created_at FROM plan_notes WHERE plan = ?1 ORDER BY id")?;
